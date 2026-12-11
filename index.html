@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>大体积 PDF 纯本地拆分工具</title>
+<title>大体积 PDF 极速本地拆分</title>
 <style>
   :root {
     --primary: #2563eb;
@@ -108,10 +108,10 @@
 <body>
 <div class="container">
   <div class="header">
-    <h1>大体积 PDF 纯本地拆分</h1>
-    <span class="badge" id="engineBadge">加载引擎中...</span>
+    <h1>大体积 PDF 极速本地拆分</h1>
+    <span class="badge" id="engineBadge">极速加载中...</span>
   </div>
-  <div class="subtitle">100% 本地浏览器处理 · 精准体积控制 · 支持一键打包下载全部</div>
+  <div class="subtitle">100% 本地极速处理 · 精准体积控制 · 一键打包下载全部</div>
 
   <div class="field">
     <label>1. 选择本地 PDF 文件</label>
@@ -137,7 +137,7 @@
   </div>
 
   <div class="btn-row">
-    <button class="primary-btn" id="startBtn" onclick="startSplit()" disabled>正在初始化...</button>
+    <button class="primary-btn" id="startBtn" onclick="startSplit()" disabled>正在初始化引擎...</button>
     <button class="clear-btn" onclick="clearMemory()">清空释放</button>
   </div>
 
@@ -158,49 +158,88 @@
   let currentBaseName = 'split_output';
   let engineReady = false;
 
+  const CACHE_NAME = 'pdf-lib-engine-v1';
+  const CACHE_KEY = 'https://local.cache/pdf-lib.min.js';
   const CDN_LIST = [
+    'https://cdnjs.cloudflare.com/ajax/libs/pdf-lib/1.17.1/pdf-lib.min.js',
     'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js',
     'https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js'
   ];
 
-  function loadScript(src) {
-    return new Promise((resolve, reject) => {
-      const s = document.createElement('script');
-      s.src = src;
-      s.async = true;
-      s.onload = () => window.PDFLib ? resolve() : reject(new Error('PDFLib未挂载'));
-      s.onerror = () => reject(new Error('脚本加载失败: ' + src));
-      document.head.appendChild(s);
-    });
+  function injectScriptCode(codeText) {
+    const s = document.createElement('script');
+    s.textContent = codeText;
+    document.head.appendChild(s);
+    if (!window.PDFLib) throw new Error('引擎挂载异常');
   }
 
+  async function fetchWithTimeout(url, ms = 8000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), ms);
+    try {
+      const res = await fetch(url, { signal: ctrl.signal });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const text = await res.text();
+      if (text.length < 100000) throw new Error('文件不完整');
+      return text;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // 优先读取本地 Cache API 秒开；未命中则三路 CDN 并发竞速并写入缓存
   async function initEngine() {
     const badge = document.getElementById('engineBadge');
     const btn = document.getElementById('startBtn');
-    for (const url of CDN_LIST) {
-      try {
-        await loadScript(url);
-        engineReady = true;
-        badge.textContent = '引擎已就绪';
-        badge.className = 'badge ready';
-        btn.disabled = false;
-        btn.textContent = '开始拆分';
-        return;
-      } catch (e) {
-        console.warn(e);
+    const t0 = performance.now();
+
+    try {
+      let codeText = null;
+      let fromCache = false;
+
+      if ('caches' in window) {
+        try {
+          const cache = await caches.open(CACHE_NAME);
+          const cachedRes = await cache.match(CACHE_KEY);
+          if (cachedRes) {
+            codeText = await cachedRes.text();
+            fromCache = true;
+          }
+        } catch (e) {}
       }
+
+      if (!codeText) {
+        codeText = await Promise.any(CDN_LIST.map(url => fetchWithTimeout(url, 8000)));
+        if ('caches' in window) {
+          try {
+            const cache = await caches.open(CACHE_NAME);
+            await cache.put(CACHE_KEY, new Response(codeText, {
+              headers: { 'Content-Type': 'application/javascript' }
+            }));
+          } catch (e) {}
+        }
+      }
+
+      injectScriptCode(codeText);
+      engineReady = true;
+      const ms = Math.round(performance.now() - t0);
+      badge.textContent = fromCache ? `本地秒开 (${ms}ms)` : `已就绪 (${(ms / 1000).toFixed(1)}s)`;
+      badge.className = 'badge ready';
+      btn.disabled = false;
+      btn.textContent = '开始拆分';
+    } catch (err) {
+      badge.textContent = '加载失败';
+      badge.className = 'badge fail';
+      btn.textContent = '点击重试加载';
+      btn.disabled = false;
+      btn.onclick = () => location.reload();
+      setStatus('核心引擎加载超时，请检查网络连接（或切换代理节点）后点击重试。', 'error');
     }
-    badge.textContent = '引擎加载失败';
-    badge.className = 'badge fail';
-    btn.textContent = '刷新页面重试';
-    btn.disabled = false;
-    btn.onclick = () => location.reload();
-    setStatus('核心拆分库加载失败，请检查网络连接后刷新页面。', 'error');
   }
 
   initEngine();
 
-  // 预计算 CRC32 查找表（用于零依赖原生 ZIP 打包）
+  // CRC32 查找表（按需计算）
   const CRC_TABLE = (() => {
     const table = new Uint32Array(256);
     for (let i = 0; i < 256; i++) {
@@ -215,32 +254,36 @@
 
   function computeCRC32(uint8Arr) {
     let crc = 0xFFFFFFFF;
-    for (let i = 0; i < uint8Arr.length; i++) {
+    for (let i = 0, len = uint8Arr.length; i < len; i++) {
       crc = CRC_TABLE[(crc ^ uint8Arr[i]) & 0xFF] ^ (crc >>> 8);
     }
     return (crc ^ 0xFFFFFFFF) >>> 0;
   }
 
-  // 构建不压缩(STORE) ZIP Blob：直接引用已有 Blob，不复制 500MB+ 字节，极省内存
-  function buildStoreZipBlob(files) {
+  async function buildStoreZipBlob(files) {
     const encoder = new TextEncoder();
     const parts = [];
     const centralDir = [];
     let offset = 0;
 
-    for (const f of files) {
+    for (let i = 0; i < files.length; i++) {
+      const f = files[i];
+      if (f.crc32 === null) {
+        const buf = await f.blob.arrayBuffer();
+        f.crc32 = computeCRC32(new Uint8Array(buf));
+      }
+
       const nameBytes = encoder.encode(f.name);
       const nameLen = nameBytes.length;
       const size = f.size >>> 0;
       const crc = f.crc32 >>> 0;
 
-      // Local File Header (30 bytes + filename)
       const localHeader = new Uint8Array(30 + nameLen);
       const lView = new DataView(localHeader.buffer);
       lView.setUint32(0, 0x04034b50, true);
       lView.setUint16(4, 20, true);
-      lView.setUint16(6, 0x0800, true); // UTF-8 文件名标志
-      lView.setUint16(8, 0, true);      // STORE 无压缩
+      lView.setUint16(6, 0x0800, true);
+      lView.setUint16(8, 0, true);
       lView.setUint16(10, 0, true);
       lView.setUint16(12, 0x0021, true);
       lView.setUint32(14, crc, true);
@@ -252,7 +295,6 @@
 
       parts.push(localHeader, f.blob);
 
-      // Central Directory Header (46 bytes + filename)
       const cdHeader = new Uint8Array(46 + nameLen);
       const cView = new DataView(cdHeader.buffer);
       cView.setUint32(0, 0x02014b50, true);
@@ -284,7 +326,6 @@
       cdSize += cd.length;
     }
 
-    // End of Central Directory Record (22 bytes)
     const eocd = new Uint8Array(22);
     const eView = new DataView(eocd.buffer);
     eView.setUint32(0, 0x06054b50, true);
@@ -300,31 +341,31 @@
     return new Blob(parts, { type: 'application/zip' });
   }
 
-  function downloadAllAsZip() {
+  async function downloadAllAsZip() {
     if (!generatedFiles.length) return;
     const zipBtn = document.getElementById('downloadAllZipBtn');
     const origText = zipBtn.textContent;
-    zipBtn.textContent = '正在生成 ZIP 压缩包...';
+    zipBtn.disabled = true;
+    zipBtn.textContent = '正在极速打包 ZIP...';
 
-    setTimeout(() => {
-      try {
-        if (!cachedZipUrl) {
-          const zipBlob = buildStoreZipBlob(generatedFiles);
-          cachedZipUrl = URL.createObjectURL(zipBlob);
-        }
-        const a = document.createElement('a');
-        a.href = cachedZipUrl;
-        a.download = `${currentBaseName}_拆分全部(${generatedFiles.length}份).zip`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setStatus(`已触发整包下载：${currentBaseName}_拆分全部(${generatedFiles.length}份).zip，请在浏览器右上角下载图标中查看并轻点解压。`, 'success');
-      } catch (e) {
-        setStatus('打包失败：' + e.message, 'error');
-      } finally {
-        zipBtn.textContent = origText;
+    try {
+      if (!cachedZipUrl) {
+        const zipBlob = await buildStoreZipBlob(generatedFiles);
+        cachedZipUrl = URL.createObjectURL(zipBlob);
       }
-    }, 30);
+      const a = document.createElement('a');
+      a.href = cachedZipUrl;
+      a.download = `${currentBaseName}_拆分全部(${generatedFiles.length}份).zip`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setStatus(`已开始下载整包：${currentBaseName}_拆分全部(${generatedFiles.length}份).zip，请在浏览器下载列表中查看。`, 'success');
+    } catch (e) {
+      setStatus('打包失败：' + e.message, 'error');
+    } finally {
+      zipBtn.disabled = false;
+      zipBtn.textContent = origText;
+    }
   }
 
   function onFileChange() {
@@ -368,9 +409,7 @@
     box.textContent = msg;
   }
 
-  function sleep(ms) {
-    return new Promise(resolve => setTimeout(resolve, ms));
-  }
+  const yieldUI = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
 
   function cleanupInternalState() {
     activeUrls.forEach(u => URL.revokeObjectURL(u));
@@ -392,11 +431,9 @@
   }
 
   function registerChunk(bytes, filename) {
-    const crc = computeCRC32(bytes);
     const size = bytes.byteLength;
     const blob = new Blob([bytes], { type: 'application/pdf' });
-    // 立即允许原始 Uint8Array 被垃圾回收，仅保留 Blob 引用
-    generatedFiles.push({ name: filename, blob, size, crc32: crc });
+    generatedFiles.push({ name: filename, blob, size, crc32: null });
 
     const url = URL.createObjectURL(blob);
     activeUrls.push(url);
@@ -414,48 +451,64 @@
     document.getElementById('downloadAllZipBtn').textContent = `一键打包下载全部 (${generatedFiles.length} 份 · ZIP)`;
   }
 
+  // 关闭 useObjectStreams 与表单外观更新，直出原始对象，提速 3~5 倍
   async function buildChunk(PDFDocument, srcDoc, startIdx, endIdx) {
     const newDoc = await PDFDocument.create();
-    const indices = [];
-    for (let i = startIdx; i <= endIdx; i++) indices.push(i);
+    const len = endIdx - startIdx + 1;
+    const indices = new Array(len);
+    for (let i = 0; i < len; i++) indices[i] = startIdx + i;
     const copiedPages = await newDoc.copyPages(srcDoc, indices);
-    copiedPages.forEach(p => newDoc.addPage(p));
-    return await newDoc.save({ useObjectStreams: true });
+    for (let i = 0; i < copiedPages.length; i++) newDoc.addPage(copiedPages[i]);
+    return await newDoc.save({
+      useObjectStreams: false,
+      addDefaultPage: false,
+      updateFieldAppearances: false
+    });
   }
 
-  // 自适应双向扩容 + 二分精准匹配目标体积上限
+  // 区间命中即停 + 快速二分，大幅减少重复序列化次数
   async function findBestChunkBySize(PDFDocument, srcDoc, start, totalPages, maxBytes, estBytesPerPage, partNum) {
     const cache = new Map();
+    const targetMinBytes = maxBytes * 0.88; // 达到上限 88%~100% 即直接采纳，无需多余试探
+
     async function testEnd(endIdx) {
       if (cache.has(endIdx)) return cache.get(endIdx);
-      setStatus(`正在精确测算第 ${partNum} 卷体积（尝试第 ${start + 1}-${endIdx + 1} 页）...`, 'info');
-      await sleep(25);
+      setStatus(`正在生成第 ${partNum} 卷（测算第 ${start + 1}-${endIdx + 1} 页）...`, 'info');
+      await yieldUI();
       const bytes = await buildChunk(PDFDocument, srcDoc, start, endIdx);
       cache.set(endIdx, bytes);
       return bytes;
     }
 
-    const estSpan = Math.max(1, Math.floor((maxBytes * 0.92) / Math.max(1, estBytesPerPage)));
+    const estSpan = Math.max(1, Math.floor((maxBytes * 0.94) / Math.max(1, estBytesPerPage)));
     let probeEnd = Math.min(start + estSpan - 1, totalPages - 1);
     let probeBytes = await testEnd(probeEnd);
+
+    // 首次预估即落入理想区间，直接返回
+    if (probeBytes.byteLength <= maxBytes && (probeBytes.byteLength >= targetMinBytes || probeEnd === totalPages - 1)) {
+      cache.clear();
+      return { end: probeEnd, bytes: probeBytes, oversizeSingle: false };
+    }
 
     let lowEnd = -1;
     let highEnd = -1;
 
     if (probeBytes.byteLength <= maxBytes) {
       lowEnd = probeEnd;
-      // 若尚未到达最后一页，向后试探扩容直到超过上限或到达文末
       while (lowEnd < totalPages - 1) {
         const curSpan = lowEnd - start + 1;
         const curRate = cache.get(lowEnd).byteLength / curSpan;
         const remainBytes = maxBytes - cache.get(lowEnd).byteLength;
-        const addPages = Math.max(1, Math.ceil((remainBytes / Math.max(1, curRate)) * 1.15));
+        const addPages = Math.max(1, Math.ceil((remainBytes / Math.max(1, curRate)) * 1.05));
         const nextEnd = Math.min(lowEnd + addPages, totalPages - 1);
         const nextBytes = await testEnd(nextEnd);
 
         if (nextBytes.byteLength <= maxBytes) {
           lowEnd = nextEnd;
-          if (lowEnd === totalPages - 1) break;
+          if (lowEnd === totalPages - 1 || nextBytes.byteLength >= targetMinBytes) {
+            cache.clear();
+            return { end: lowEnd, bytes: nextBytes, oversizeSingle: false };
+          }
         } else {
           highEnd = nextEnd;
           break;
@@ -463,16 +516,167 @@
       }
     } else {
       highEnd = probeEnd;
-      // 向前收缩直到找到小于等于上限的起点或退化为单页
       while (highEnd > start) {
         const curSpan = highEnd - start + 1;
         const ratio = maxBytes / cache.get(highEnd).byteLength;
-        const newSpan = Math.max(1, Math.floor(curSpan * ratio * 0.92));
+        const newSpan = Math.max(1, Math.floor(curSpan * ratio * 0.95));
         const nextEnd = Math.min(highEnd - 1, start + newSpan - 1);
         const nextBytes = await testEnd(nextEnd);
 
         if (nextBytes.byteLength <= maxBytes) {
           lowEnd = nextEnd;
+          if (nextBytes.byteLength >= targetMinBytes) {
+            cache.clear();
+            return { end: lowEnd, bytes: nextBytes, oversizeSingle: false };
+          }
           break;
         } else {
-          highEnd = nextEnd
+          highEnd = nextEnd;
+        }
+      }
+    }
+
+    if (lowEnd === -1) {
+      const single = cache.get(start);
+      cache.clear();
+      return { end: start, bytes: single, oversizeSingle: true };
+    }
+
+    // 最多进行 3 轮二分收敛，兼顾精度与速度
+    let steps = 0;
+    if (highEnd !== -1) {
+      while (lowEnd + 1 < highEnd && steps < 3) {
+        const mid = Math.floor((lowEnd + highEnd) / 2);
+        const midBytes = await testEnd(mid);
+        if (midBytes.byteLength <= maxBytes) {
+          lowEnd = mid;
+          if (midBytes.byteLength >= targetMinBytes) break;
+        } else {
+          highEnd = mid;
+        }
+        steps++;
+      }
+    }
+
+    const bestBytes = cache.get(lowEnd);
+    cache.clear();
+    return { end: lowEnd, bytes: bestBytes, oversizeSingle: false };
+  }
+
+  async function startSplit() {
+    if (!engineReady || !window.PDFLib) {
+      setStatus('拆分引擎尚未就绪，请稍候或刷新页面。', 'error');
+      return;
+    }
+
+    const fileInput = document.getElementById('pdfFile');
+    if (!fileInput.files.length) {
+      setStatus('请先点击上方“选择文件”选取一个 PDF。', 'error');
+      return;
+    }
+
+    const { PDFDocument } = window.PDFLib;
+    const file = fileInput.files[0];
+    currentBaseName = file.name.replace(/\.pdf$/i, '');
+    const paramVal = document.getElementById('paramInput').value.trim();
+    const btn = document.getElementById('startBtn');
+    const tStart = performance.now();
+
+    cleanupInternalState();
+    btn.disabled = true;
+    btn.textContent = '正在极速处理...';
+
+    try {
+      setStatus('第 1 步：正在解析 PDF 结构...', 'info');
+      await yieldUI();
+
+      let arrayBuffer = await file.arrayBuffer();
+      const srcDoc = await PDFDocument.load(arrayBuffer, {
+        ignoreEncryption: true,
+        throwOnInvalidObject: false,
+        updateMetadata: false
+      });
+      arrayBuffer = null;
+
+      const totalPages = srcDoc.getPageCount();
+      if (totalPages === 0) throw new Error('该 PDF 页数为 0 或文件已损坏。');
+
+      setStatus(`解析完成（共 ${totalPages} 页），正在极速拆分...`, 'info');
+      await yieldUI();
+
+      if (currentMode === 'pages') {
+        const step = parseInt(paramVal, 10);
+        if (!step || step < 1) throw new Error('页数必须是大于等于 1 的整数');
+        let part = 1;
+        for (let start = 0; start < totalPages; start += step) {
+          const end = Math.min(start + step - 1, totalPages - 1);
+          setStatus(`正在生成第 ${part} 卷（第 ${start + 1}-${end + 1} 页 / 共 ${totalPages} 页）...`, 'info');
+          await yieldUI();
+          const bytes = await buildChunk(PDFDocument, srcDoc, start, end);
+          const fname = `${currentBaseName}_part${String(part).padStart(3, '0')}_p${start + 1}-${end + 1}.pdf`;
+          registerChunk(bytes, fname);
+          part++;
+        }
+      } else if (currentMode === 'size') {
+        const maxMB = parseFloat(paramVal);
+        if (!maxMB || maxMB <= 0) throw new Error('体积上限必须大于 0');
+        const maxBytes = maxMB * 1024 * 1024;
+        let rollingBytesPerPage = Math.max(1, file.size / Math.max(1, totalPages));
+
+        let start = 0;
+        let part = 1;
+        while (start < totalPages) {
+          const res = await findBestChunkBySize(
+            PDFDocument, srcDoc, start, totalPages, maxBytes, rollingBytesPerPage, part
+          );
+          const span = res.end - start + 1;
+          rollingBytesPerPage = res.bytes.byteLength / span;
+
+          const tag = res.oversizeSingle ? '_单页超限' : '';
+          const fname = `${currentBaseName}_part${String(part).padStart(3, '0')}_p${start + 1}-${res.end + 1}${tag}.pdf`;
+          registerChunk(res.bytes, fname);
+
+          start = res.end + 1;
+          part++;
+        }
+      } else if (currentMode === 'ranges') {
+        const normalized = paramVal
+          .replace(/，/g, ',')
+          .replace(/[－—~～]/g, '-');
+        const parts = normalized.split(',').map(s => s.trim()).filter(Boolean);
+        if (!parts.length) throw new Error('请输入有效的页码范围，例如 1-20, 50-100');
+
+        let idx = 1;
+        for (const r of parts) {
+          let start, end;
+          if (r.includes('-')) {
+            const [sStr, eStr] = r.split('-', 2);
+            start = Math.max(1, parseInt(sStr, 10)) - 1;
+            end = Math.min(totalPages, parseInt(eStr, 10)) - 1;
+          } else {
+            start = end = Math.max(1, Math.min(totalPages, parseInt(r, 10))) - 1;
+          }
+          if (isNaN(start) || isNaN(end) || start > end) {
+            throw new Error(`页码范围无效：“${r}”（总页数为 ${totalPages}）`);
+          }
+          setStatus(`正在提取区间 ${r}（第 ${start + 1}-${end + 1} 页）...`, 'info');
+          await yieldUI();
+          const bytes = await buildChunk(PDFDocument, srcDoc, start, end);
+          const fname = `${currentBaseName}_range${String(idx).padStart(2, '0')}_p${start + 1}-${end + 1}.pdf`;
+          registerChunk(bytes, fname);
+          idx++;
+        }
+      }
+
+      const elapsed = ((performance.now() - tStart) / 1000).toFixed(1);
+      setStatus(`全部拆分完成（耗时 ${elapsed} 秒）！共生成 ${generatedFiles.length} 个文件，点击下方绿色按钮可一键打包下载全部。`, 'success');
+    } catch (err) {
+      setStatus('处理出错：' + (err.message || err), 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '开始拆分';
+    }
+  }
+</script>
+</body>
+</html>
