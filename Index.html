@@ -1,0 +1,364 @@
+import os
+import gc
+import socket
+import shutil
+import zipfile
+import tempfile
+import fitz  # PyMuPDF
+from flask import Flask, request, render_template_string, send_file, after_this_request
+
+app = Flask(__name__)
+# 允许最大 4GB 文件上传
+app.config["MAX_CONTENT_LENGTH"] = 4 * 1024 * 1024 * 1024
+
+HTML_PAGE = """
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<title>大体积 PDF 拆分工具</title>
+<style>
+  :root {
+    --primary: #2563eb;
+    --primary-hover: #1d4ed8;
+    --bg: #f8fafc;
+    --card: #ffffff;
+    --text: #0f172a;
+    --muted: #64748b;
+    --border: #e2e8f0;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text);
+    display: flex; justify-content: center; align-items: flex-start;
+    min-height: 100vh;
+  }
+  .container {
+    width: 100%; max-width: 560px;
+    background: var(--card); border-radius: 16px;
+    padding: 28px; box-shadow: 0 4px 20px rgba(15, 23, 42, 0.06);
+    border: 1px solid var(--border);
+  }
+  h1 { font-size: 22px; margin: 0 0 6px 0; }
+  .subtitle { font-size: 14px; color: var(--muted); margin-bottom: 24px; }
+  .field { margin-bottom: 20px; }
+  label { display: block; font-size: 14px; font-weight: 600; margin-bottom: 8px; }
+  .file-box {
+    border: 2px dashed var(--border); border-radius: 12px;
+    padding: 22px; text-align: center; background: #f1f5f9;
+    cursor: pointer; transition: border-color 0.2s;
+  }
+  .file-box:hover { border-color: var(--primary); }
+  input[type="file"] { width: 100%; font-size: 15px; }
+  .modes {
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+  }
+  .mode-btn {
+    padding: 12px 8px; border: 1px solid var(--border);
+    border-radius: 10px; background: #fff; font-size: 14px;
+    font-weight: 500; cursor: pointer; text-align: center;
+    transition: all 0.15s;
+  }
+  .mode-btn.active {
+    background: #eff6ff; border-color: var(--primary);
+    color: var(--primary); font-weight: 600;
+  }
+  input[type="text"], input[type="number"] {
+    width: 100%; padding: 12px 14px; font-size: 16px;
+    border: 1px solid var(--border); border-radius: 10px;
+    outline: none;
+  }
+  input[type="text"]:focus, input[type="number"]:focus {
+    border-color: var(--primary);
+  }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  button.submit-btn {
+    width: 100%; padding: 14px; font-size: 16px; font-weight: 600;
+    color: #fff; background: var(--primary); border: none;
+    border-radius: 12px; cursor: pointer; margin-top: 8px;
+  }
+  button.submit-btn:disabled { background: #94a3b8; cursor: not-allowed; }
+  .status {
+    margin-top: 16px; padding: 12px; border-radius: 10px;
+    font-size: 14px; display: none;
+  }
+  .status.info { display: block; background: #eff6ff; color: #1e40af; }
+  .status.error { display: block; background: #fef2f2; color: #991b1b; }
+</style>
+</head>
+<body>
+<div class="container">
+  <h1>大体积 PDF 纯拆分工具</h1>
+  <div class="subtitle">支持 500MB+ 超大文件 · 无损直出 · 自动打包下载</div>
+
+  <form id="splitForm" method="POST" action="/split" enctype="multipart/form-data">
+    <div class="field">
+      <label>1. 选择 PDF 文件（支持从 iPad“文件”应用选取）</label>
+      <div class="file-box">
+        <input type="file" name="pdf_file" id="pdfFile" accept="application/pdf,.pdf" required>
+      </div>
+    </div>
+
+    <div class="field">
+      <label>2. 选择拆分模式</label>
+      <input type="hidden" name="mode" id="modeInput" value="pages">
+      <div class="modes">
+        <div class="mode-btn active" data-mode="pages" onclick="selectMode('pages', this)">按固定页数</div>
+        <div class="mode-btn" data-mode="size" onclick="selectMode('size', this)">按体积上限</div>
+        <div class="mode-btn" data-mode="ranges" onclick="selectMode('ranges', this)">按指定页码</div>
+      </div>
+    </div>
+
+    <div class="field" id="paramField">
+      <label id="paramLabel">每个文件包含的页数</label>
+      <input type="number" name="param" id="paramInput" value="50" min="1" required>
+      <div class="hint" id="paramHint">例如输入 50，则每 50 页拆分为一个独立 PDF</div>
+    </div>
+
+    <button type="submit" class="submit-btn" id="submitBtn">开始拆分并下载 ZIP</button>
+    <div class="status" id="statusBox"></div>
+  </form>
+</div>
+
+<script>
+  function selectMode(mode, el) {
+    document.getElementById('modeInput').value = mode;
+    document.querySelectorAll('.mode-btn').forEach(b => b.classList.remove('active'));
+    el.classList.add('active');
+
+    const label = document.getElementById('paramLabel');
+    const input = document.getElementById('paramInput');
+    const hint = document.getElementById('paramHint');
+
+    if (mode === 'pages') {
+      label.textContent = '每个文件包含的页数';
+      input.type = 'number';
+      input.min = '1';
+      input.step = '1';
+      input.value = '50';
+      hint.textContent = '例如输入 50，则每 50 页拆分为一个独立 PDF';
+    } else if (mode === 'size') {
+      label.textContent = '单个文件最大体积 (MB)';
+      input.type = 'number';
+      input.min = '1';
+      input.step = '0.5';
+      input.value = '80';
+      hint.textContent = '例如输入 80，则自动控制每个子文件不超过 80MB';
+    } else {
+      label.textContent = '指定页码范围（英文逗号分隔）';
+      input.type = 'text';
+      input.removeAttribute('min');
+      input.removeAttribute('step');
+      input.value = '1-20, 50-100';
+      hint.textContent = '例如：1-20, 50-100, 125（支持单页与区间混合）';
+    }
+  }
+
+  document.getElementById('splitForm').addEventListener('submit', async function(e) {
+    e.preventDefault();
+    const fileInput = document.getElementById('pdfFile');
+    if (!fileInput.files.length) return;
+
+    const btn = document.getElementById('submitBtn');
+    const status = document.getElementById('statusBox');
+    btn.disabled = true;
+    btn.textContent = '正在传输并拆分中，请勿关闭页面...';
+    status.className = 'status info';
+    status.textContent = '大文件传输与拆分需要数十秒，完成后浏览器会自动弹出下载提示。';
+
+    try {
+      const formData = new FormData(this);
+      const response = await fetch('/split', { method: 'POST', body: formData });
+
+      if (!response.ok) {
+        const errText = await response.text();
+        throw new Error(errText || '拆分失败');
+      }
+
+      const blob = await response.blob();
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const origName = fileInput.files[0].name.replace(/\\.pdf$/i, '');
+      a.download = origName + '_split.zip';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+
+      status.className = 'status info';
+      status.textContent = '拆分完成！请在浏览器下载列表中查看 ZIP 压缩包。';
+    } catch (err) {
+      status.className = 'status error';
+      status.textContent = '出错：' + err.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '开始拆分并下载 ZIP';
+    }
+  });
+</script>
+</body>
+</html>
+"""
+
+
+def run_split_pages(doc, out_dir: str, base_name: str, pages_per_file: int):
+    total_pages = len(doc)
+    part = 1
+    for start in range(0, total_pages, pages_per_file):
+        end = min(start + pages_per_file - 1, total_pages - 1)
+        out_doc = fitz.open()
+        out_doc.insert_pdf(doc, from_page=start, to_page=end)
+        out_file = os.path.join(out_dir, f"{base_name}_part{part:03d}_p{start+1}-{end+1}.pdf")
+        out_doc.save(out_file, garbage=3, deflate=True)
+        out_doc.close()
+        gc.collect()
+        part += 1
+
+
+def run_split_ranges(doc, out_dir: str, base_name: str, ranges_str: str):
+    total_pages = len(doc)
+    ranges = [r.strip() for r in ranges_str.split(",") if r.strip()]
+    valid_count = 0
+    for idx, r in enumerate(ranges, start=1):
+        if "-" in r:
+            s_str, e_str = r.split("-", 1)
+            start = max(1, int(s_str.strip())) - 1
+            end = min(total_pages, int(e_str.strip())) - 1
+        else:
+            start = end = max(1, min(total_pages, int(r.strip()))) - 1
+        if start > end:
+            continue
+        out_doc = fitz.open()
+        out_doc.insert_pdf(doc, from_page=start, to_page=end)
+        out_file = os.path.join(out_dir, f"{base_name}_range{idx:02d}_p{start+1}-{end+1}.pdf")
+        out_doc.save(out_file, garbage=3, deflate=True)
+        out_doc.close()
+        gc.collect()
+        valid_count += 1
+    if valid_count == 0:
+        raise ValueError("未找到有效的页码范围，请检查输入格式与总页数。")
+
+
+def run_split_size(doc, out_dir: str, base_name: str, input_size: int, max_mb: float):
+    total_pages = len(doc)
+    max_bytes = max_mb * 1024 * 1024
+    avg_page_bytes = max(1, input_size / max(1, total_pages))
+    est_step = max(1, int((max_bytes * 0.85) / avg_page_bytes))
+
+    start = 0
+    part = 1
+    while start < total_pages:
+        end = min(start + est_step - 1, total_pages - 1)
+        while True:
+            out_doc = fitz.open()
+            out_doc.insert_pdf(doc, from_page=start, to_page=end)
+            buf = out_doc.tobytes(garbage=3, deflate=True)
+            current_size = len(buf)
+            out_doc.close()
+
+            if current_size > max_bytes and end > start:
+                ratio = max_bytes / current_size
+                new_span = max(1, int((end - start + 1) * ratio * 0.9))
+                end = start + new_span - 1
+            else:
+                break
+
+        out_file = os.path.join(out_dir, f"{base_name}_part{part:03d}_p{start+1}-{end+1}.pdf")
+        with open(out_file, "wb") as f:
+            f.write(buf)
+        del buf
+        gc.collect()
+        start = end + 1
+        part += 1
+
+
+@app.route("/", methods=["GET"])
+def index():
+    return render_template_string(HTML_PAGE)
+
+
+@app.route("/split", methods=["POST"])
+def split_endpoint():
+    if "pdf_file" not in request.files:
+        return "未检测到上传文件", 400
+
+    uploaded = request.files["pdf_file"]
+    if not uploaded.filename:
+        return "文件名为空", 400
+
+    mode = request.form.get("mode", "pages")
+    param = request.form.get("param", "").strip()
+
+    work_dir = tempfile.mkdtemp(prefix="pdf_split_")
+
+    @after_this_request
+    def cleanup(response):
+        shutil.rmtree(work_dir, ignore_errors=True)
+        return response
+
+    try:
+        input_path = os.path.join(work_dir, "input.pdf")
+        # 流式写入磁盘，避免大文件常驻内存
+        uploaded.save(input_path)
+        input_size = os.path.getsize(input_path)
+
+        base_name = os.path.splitext(os.path.basename(uploaded.filename))[0]
+        out_dir = os.path.join(work_dir, "outputs")
+        os.makedirs(out_dir, exist_ok=True)
+
+        doc = fitz.open(input_path)
+        if mode == "pages":
+            pages = int(param)
+            if pages < 1:
+                raise ValueError("页数必须大于等于 1")
+            run_split_pages(doc, out_dir, base_name, pages)
+        elif mode == "size":
+            max_mb = float(param)
+            if max_mb <= 0:
+                raise ValueError("体积上限必须大于 0")
+            run_split_size(doc, out_dir, base_name, input_size, max_mb)
+        elif mode == "ranges":
+            run_split_ranges(doc, out_dir, base_name, param)
+        else:
+            raise ValueError("未知拆分模式")
+        doc.close()
+
+        # 使用 ZIP_STORED（仅打包不压缩），零 CPU 耗时、零额外内存膨胀，且方便 iPad Safari 单次下载
+        zip_path = os.path.join(work_dir, f"{base_name}_split.zip")
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+            for fname in sorted(os.listdir(out_dir)):
+                zf.write(os.path.join(out_dir, fname), arcname=fname)
+
+        return send_file(
+            zip_path,
+            mimetype="application/zip",
+            as_attachment=True,
+            download_name=f"{base_name}_split.zip",
+        )
+    except Exception as e:
+        return str(e), 400
+
+
+def get_lan_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "127.0.0.1"
+
+
+if __name__ == "__main__":
+    lan_ip = get_lan_ip()
+    print("=" * 50)
+    print("PDF 拆分工具已启动！")
+    print(f"本机访问：http://127.0.0.1:8080")
+    print(f"iPad 局域网访问：http://{lan_ip}:8080")
+    print("=" * 50)
+    app.run(host="0.0.0.0", port=8080, threaded=True)
